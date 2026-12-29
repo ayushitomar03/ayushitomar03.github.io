@@ -1153,3 +1153,27 @@ a.demo-link--ghost {
     max-width: 54rem;
   }
 }
+
+/* Post header: read time and published date on one line, same size and colour. */
+.page__inner-wrap > header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 1.1em;
+  row-gap: 0.2em;
+  margin-bottom: 1.6em;
+
+  .page__title { flex-basis: 100%; margin-bottom: 0.35em; }
+
+  .page__meta,
+  .page__date {
+    margin: 0;
+    font-size: 0.8rem;
+    font-weight: 400;
+    letter-spacing: 0.01em;
+    color: var(--text-muted, var(--global-text-color-light));
+
+    strong { font-weight: 400; }
+    i { font-size: 1em; width: auto; margin-right: 0.3em; }
+  }
+}
