@@ -1127,7 +1127,7 @@ a.demo-link--ghost {
     &.is-active { opacity: 1; font-weight: 600; }
   }
 }
-@media (min-width: 1240px) {
+@media (min-width: 1100px) {
   .post-toc {
     position: fixed;
     top: 7.5rem;
@@ -1140,5 +1140,16 @@ a.demo-link--ghost {
     border-radius: 0;
     max-height: calc(100vh - 10rem);
     overflow-y: auto;
+  }
+}
+
+/* Between 1100px and ~1375px the centred column would run under the fixed
+   contents list, so shift the column right of it instead. */
+@media (min-width: 1100px) and (max-width: 1375px) {
+  #main:has(.post-toc):not(:has(.sidebar)) .page {
+    margin-left: 16rem;
+    margin-right: 1.5rem;
+    width: auto;
+    max-width: 54rem;
   }
 }
