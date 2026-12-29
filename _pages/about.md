@@ -10,11 +10,11 @@ redirect_from:
 
 <div class="intro-grid">
 <div class="intro-main">
-<p class="intro-lede">Hi, I'm Ayushi. I work on developing agentic AI systems, inference
-optimization, training, and evaluation of multimodal AI agents.</p>
+<p class="intro-lede">Hi, I'm Ayushi. I work on voice AI models: training and fine-tuning
+speech models, and building evals that measure how well they hold a real conversation.</p>
 
-<p class="intro-body">More recently, I've been building voice and multimodal agents and exploring
-how multi-agent systems can reason, collaborate, and operate in real time.</p>
+<p class="intro-body">More recently, I've been fine-tuning full-duplex speech models like Moshi
+and testing how voice benchmarks and their AI judges score them.</p>
 
 <p class="intro-body">Here, I write about the systems I build, the experiments behind them, and
 the engineering lessons I learn along the way.</p>
