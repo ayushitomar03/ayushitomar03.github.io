@@ -1,6 +1,16 @@
 # Long-form articles published on X (@AyushiTomar147), newest first.
 # To add one: copy an entry and fill in title, date ("YYYY-MM-DD HH:MM:SS +0000"), url and summary.
 
+- title: "Testing Gemini's full-duplex voice"
+  date: 2026-12-22 08:07:08 +0000
+  url: https://x.com/AyushiTomar147/status/2135285998124949626
+  summary: "Gemini Live Duplex across four scenarios: backchannels, interruptions, background noise and multi-step tasks. It handles overlapping speech and corrections well, but struggled to follow a 10-step sequence in order, even with high thinking enabled."
+
+- title: "Testing my voice agent with DeepEval's voice metrics"
+  date: 2026-12-12 10:28:32 +0000
+  url: https://x.com/AyushiTomar147/status/2131697706515193982
+  summary: "My Whisper + Kokoro voice agent on 100 SLURP commands: 73/100 transcribed correctly (Whisper alone: 72). Intelligibility checks audio quality, not whether words are clear, and the naturalness score can't tell how human the voice sounds."
+
 - title: "Full-duplex voice AI and the realization gap"
   date: 2026-10-16 05:22:49 +0000
   url: https://x.com/AyushiTomar147/status/2110964661973881245

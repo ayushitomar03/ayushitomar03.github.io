@@ -17,6 +17,32 @@ layout: default
 <div id="main" role="main">
   {% include sidebar.html %}
 
+  {% if page.toc_left %}
+  <nav class="post-toc" aria-label="Contents">
+    <div class="post-toc__title">Contents</div>
+    <ol class="post-toc__list"></ol>
+  </nav>
+  <script>
+    document.addEventListener("DOMContentLoaded", function () {
+      var list = document.querySelector(".post-toc__list");
+      var heads = document.querySelectorAll(".page__content h2[id]");
+      if (!list || !heads.length) { var n = document.querySelector(".post-toc"); if (n) n.remove(); return; }
+      var links = [];
+      heads.forEach(function (h) {
+        var li = document.createElement("li"), a = document.createElement("a");
+        a.href = "#" + h.id; a.textContent = h.textContent.trim();
+        li.appendChild(a); list.appendChild(li); links.push([h, a]);
+      });
+      function mark() {
+        var cur = null;
+        links.forEach(function (p) { if (p[0].getBoundingClientRect().top < 140) cur = p[1]; });
+        links.forEach(function (p) { p[1].classList.toggle("is-active", p[1] === cur); });
+      }
+      window.addEventListener("scroll", mark, { passive: true }); mark();
+    });
+  </script>
+  {% endif %}
+
   <article class="page" itemscope itemtype="http://schema.org/CreativeWork">
     {% if page.title %}<meta itemprop="headline" content="{{ page.title | markdownify | strip_html | strip_newlines | escape_once }}">{% endif %}
     {% if page.excerpt %}<meta itemprop="description" content="{{ page.excerpt | markdownify | strip_html | strip_newlines | escape_once }}">{% endif %}
