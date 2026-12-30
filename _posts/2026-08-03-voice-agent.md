@@ -2,35 +2,38 @@
 title: 'Building a Desktop Voice Agent'
 date: 2026-08-03
 permalink: /blog/voice-agent/
+toc_left: true
 tags:
   - voice
   - agents
   - llm-systems
-excerpt: "A voice agent that operates a macOS desktop: the architecture, the decisions that shaped it, why interruption handling is the hard part, where the latency budget goes, and the self-improving loop being built around it."
+excerpt: "A self-hosted voice agent that operates my Mac: how it's put together, the choices behind each part, why interruptions are the hard part, where the latency goes, and the loop I'm building to improve it."
 ---
 
-Imagine controlling your entire Mac with your voice — opening websites, navigating apps, answering
-questions, and interacting with anything on your screen, all without touching your keyboard or
-mouse.
+I built a voice agent that operates my Mac end to end. You talk to it the way you'd talk to a
+person, interrupting it and correcting yourself mid-sentence, and it turns that into real actions:
+searching flights against my calendar, building Spotify playlists, drafting Gmail replies, and
+shopping on real websites by reading the screen.
 
-This is the promise of voice-first AI agents: combining speech recognition, LLMs, vision models, and
-low-latency inference into a system that can understand what you say and actually take action on
-your computer.
+Under the hood it's a full stack. Echo cancellation and a staged interruption detector let you cut
+it off without it cutting itself off. Whisper, Kokoro and a 32B vision model run self-hosted on one
+GPU. An intent parser splits one sentence into several tasks, and anything that spends money or
+sends a message needs a spoken yes. Around the agent I built an evaluation setup that checks
+results in the real world, an Opus 5 judge tested against my own labels, and a self-improving loop
+that diagnoses failures, patches them and keeps only what scores better. I've also started
+training: DPO on the vision model's dead clicks moved held-out preference accuracy from 0.55 to
+0.77.
 
-In this write-up, I'll walk through how I built a self-hosted voice agent for macOS — from
-real-time speech detection and GPU-accelerated speech-to-text to intelligent command routing,
-vision-based UI interaction, and inference optimization. I'll cover the architecture behind the
-system, the decisions that shaped each component, and the approaches I used to reduce latency and
-make the agent feel fast and natural in real-time interactions.
+Here's how each part works and why I built it that way.
 
 <div class="feature-card">
   <span class="feature-card__eyebrow">Demo</span>
-  <span class="feature-card__title">Speech in, real work out — including an interruption handled mid-sentence</span>
+  <span class="feature-card__title">Speech in, real work out, including an interruption handled mid-sentence</span>
   <p>Screen recording of the end-to-end flow.</p>
   <a class="demo-link" href="https://drive.google.com/file/d/1VYD-pNZ1JQjTf9YcGA3C4L3KdG8Uwdwj/view?usp=sharing" target="_blank" rel="noopener">Watch the demo</a>
 </div>
 
-## System architecture
+## Architecture
 
 ```mermaid
 %%{init: {'flowchart':{'curve':'basis','nodeSpacing':46,'rankSpacing':56,'padding':14}}}%%
@@ -69,60 +72,49 @@ flowchart TB
     RERUN -. "keep · revert · refused · discard" .-> RUN
   end
 
-  SPK ==> RUN
+  SERVE ==> LOOP
 
 
   class PARSE,VIS,SCORE,RSCH model
 
 ```
 
-The system has two parts: a **serving path**, where every step needs to meet a strict latency
-target, and an **offline improvement loop**, where latency is not a constraint. The improvement loop
-works because the serving path captures useful information at each stage — a transcript of what was
-said, the tasks the agent identified, and the outcome of each action. These records give us
-something concrete to evaluate, allowing a judge to assess the agent's performance and a reward
-function to measure how well it did.
+There are two halves. The **serving path** is what runs while you talk, and every step has to be
+fast. The **improvement loop** runs offline, so speed doesn't matter there. The loop only works
+because the serving path logs what was said, which tasks the agent picked out, and what each
+action actually did. That gives a judge something concrete to score.
 
-| Component | Choice | Why |
+| Part | What I used | Why |
 |---|---|---|
-| Speech recognition | Whisper large-v3 | open weights, so it runs on owned hardware and can transcribe inside the endpoint wait rather than after it |
-| Speech synthesis | Kokoro | streams in chunks, so playback starts before synthesis finishes |
-| UI understanding | Qwen2.5-VL-32B (AWQ) | usable coordinate grounding, and AWQ fits one 80 GB card with room left to serve |
-| Intent parsing | Claude Haiku 4.5 | structured output pinned by `tool_choice`, and reliable about returning `null` rather than inventing a value |
-| Judge | Opus 5 | a tier above the model it grades, so it is not scoring its own house style |
-| Echo cancellation | WebRTC AEC3 | the only one of three tested that left no speech-shaped residue |
-| Voice activity | Silero VAD | returns a speech probability per frame rather than a raw energy threshold |
+| Speech to text | Whisper large-v3 | open weights, so it runs on my GPU and can transcribe during the end-of-turn wait instead of after it |
+| Text to speech | Kokoro | streams in chunks, so playback starts before synthesis finishes |
+| Screen understanding | Qwen2.5-VL-32B (AWQ) | decent at pointing to coordinates, and AWQ fits on one 80 GB card with room to serve |
+| Intent parsing | Claude Haiku 4.5 | follows the output schema via `tool_choice`, and returns `null` instead of making up a value |
+| Judge | Opus 5 | a tier above the model it grades, so it isn't scoring its own style |
+| Echo cancellation | WebRTC AEC3 | the only one of three I tested that left no speech-like residue |
+| Voice activity | Silero VAD | gives a speech probability per frame instead of a raw volume threshold |
 
 ## Design choices
 
-### Where intent parsing should run
+### Where intent parsing runs
 
-**Correctness drove our choice of model for intent parsing.** We first tested a smaller local 32B
-model, but it struggled to reliably follow the structured output requirements. If the user didn't
-provide a `depart_date`, for example, the model might default to today's date. It could also assume
-a `trip_type` such as one-way when the user hadn't specified one. **Claude Haiku 4.5**, on the other
-hand, consistently followed the schema and returned `null` when a value was not provided.
+I first tried a local 32B model for parsing, since the GPU was already serving the vision model. It
+kept breaking the schema. If you didn't say a date, it filled in today's date. If you didn't say
+one-way or return, it picked one. Haiku 4.5 followed the schema and returned `null` for anything
+you didn't say.
 
-We initially expected the local model to have a significant latency advantage because the GPU was
-already serving our vision model. But in side-by-side testing, the local model took **1.5–2 seconds
-per call**, giving us only about a **100–400 ms** advantage over the hosted model.
+I expected the local model to be much faster, but it took 1.5–2 s per call, only 100–400 ms quicker
+than Haiku. A few hundred milliseconds isn't worth wrong bookings, so parsing goes to Haiku and
+vision stays local.
 
-At that point, the trade-off was straightforward: **a few hundred milliseconds of latency wasn't
-worth sacrificing correctness.** We use Claude for intent parsing, where accurate interpretation is
-critical, while keeping the vision model local.
+### One utterance, many tasks
 
-### How to represent an utterance
-
-The next question was how to represent a user's request. A simple approach is to classify each
-transcript into one intent. Natural speech quickly breaks this assumption:
+The obvious approach is to classify each transcript into one intent. Real speech breaks that fast:
 
 > "Find me a flight to Denver on the 23rd — no wait, the 30th, and put on some music."
 
-This contains a **self-correction** and a **second request**. A single-intent classifier has to
-choose one interpretation and will lose something.
-
-Instead, we represent each utterance as a **list of tasks**. Each task contains its intent,
-parameters, execution details, and dependencies.
+That has a correction and a second request. A single-intent classifier has to drop one of them. So I
+parse each utterance into a **list of tasks**, each with its intent, parameters and dependencies.
 
 <figure class="diagram">
 <svg viewBox="0 0 720 214" role="img" aria-labelledby="parse-t">
@@ -155,22 +147,14 @@ parameters, execution details, and dependencies.
 </svg>
 </figure>
 
-This keeps corrections and compound requests inside the parsing layer. They don't need special
-handling later.
+Corrections and compound requests get resolved inside the parse, so nothing downstream needs special
+cases. Routing works the same way: more keywords didn't fix misroutes, more context did. The router
+sees the last eight turns from both sides, plus preferences saved across sessions.
 
-The same idea applies to routing. Adding more keywords doesn't solve routing failures. **Context
-does.** The router uses the last eight turns from both sides, along with preferences accumulated
-across sessions.
+### Never guess a missing value
 
-### Slot filling without guessing
-
-The rule is simple: **if the user didn't provide a value, return `null`. Never guess.**
-
-For example:
-
-> "Book me a flight to Denver."
-
-The agent should ask for the date instead of assuming tomorrow.
+If you didn't give a value, the parser returns `null`. "Book me a flight to Denver" should get a
+question about the date, not a search for tomorrow.
 
 <figure class="diagram">
 <svg viewBox="0 0 700 182" role="img" aria-labelledby="guess-t">
@@ -201,45 +185,53 @@ The agent should ask for the date instead of assuming tomorrow.
 </svg>
 </figure>
 
-Asking costs one extra turn. Guessing can produce a result the user never asked for. A wrong date
-can still look completely valid.
+Asking costs one extra turn. A guessed date looks completely valid, which makes it worse than an
+obvious error. The same rule holds outside parsing: if a calendar lookup fails, the agent says it
+failed instead of reporting an empty day.
 
-We apply the same rule beyond parsing. If a calendar lookup fails, the agent reports the failure
-instead of returning an empty schedule. **When the system doesn't know, it should say so.**
+### Picking the voice
 
-### Choosing the text-to-speech engine
+I needed TTS that sounds natural and is fast enough to stream. I started with **Piper**, which runs
+on-device and is tiny. Tuning its prosody didn't help much, so the limit was the model itself. Then
+I tried **Kokoro** on the GPU:
 
-For TTS, we had two requirements: natural enough for conversation and fast enough for streaming.
+<figure class="diagram">
+<svg viewBox="0 0 700 110" role="img" aria-labelledby="tts-t">
+<title id="tts-t">Warm synthesis latency, Kokoro on GPU vs Piper on-device</title>
+<g font-family="Inter, system-ui, sans-serif" fill="currentColor">
+<line x1="190.0" y1="8" x2="190.0" y2="84" stroke="var(--d-line)" opacity="0.35"/>
+<text x="190.0" y="100" font-size="9.5" text-anchor="middle" fill="var(--d-muted)">0</text>
+<line x1="271.8" y1="8" x2="271.8" y2="84" stroke="var(--d-line)" opacity="0.35"/>
+<text x="271.8181818181818" y="100" font-size="9.5" text-anchor="middle" fill="var(--d-muted)">100</text>
+<line x1="353.6" y1="8" x2="353.6" y2="84" stroke="var(--d-line)" opacity="0.35"/>
+<text x="353.6363636363636" y="100" font-size="9.5" text-anchor="middle" fill="var(--d-muted)">200</text>
+<line x1="435.5" y1="8" x2="435.5" y2="84" stroke="var(--d-line)" opacity="0.35"/>
+<text x="435.4545454545455" y="100" font-size="9.5" text-anchor="middle" fill="var(--d-muted)">300</text>
+<line x1="517.3" y1="8" x2="517.3" y2="84" stroke="var(--d-line)" opacity="0.35"/>
+<text x="517.2727272727273" y="100" font-size="9.5" text-anchor="middle" fill="var(--d-muted)">400</text>
+<line x1="599.1" y1="8" x2="599.1" y2="84" stroke="var(--d-line)" opacity="0.35"/>
+<text x="599.090909090909" y="100" font-size="9.5" text-anchor="middle" fill="var(--d-muted)">500</text>
+<text x="650" y="100" font-size="9.5" text-anchor="start" fill="var(--d-muted)">ms</text>
+<text x="178" y="26" font-size="11.5" text-anchor="end">Kokoro (GPU)</text>
+<rect x="258.7" y="14" width="36.0" height="16" rx="3" fill="var(--d-accent)" opacity="1"/>
+<text x="302.72727272727275" y="26" font-size="11" text-anchor="start" font-weight="600">84–128 ms</text>
+<text x="178" y="62" font-size="11.5" text-anchor="end">Piper (on-device)</text>
+<rect x="303.7" y="50" width="300.3" height="16" rx="3" fill="var(--d-muted)" opacity="0.55"/>
+<text x="612.0" y="62" font-size="11" text-anchor="start">139–506 ms</text>
+</g>
+</svg>
+<figcaption>Warm latency per call. Kokoro ran on the GPU with vLLM capped at 60% utilisation. Its first call takes about 1,370 ms, but after that it's faster than Piper's best case.</figcaption>
+</figure>
 
-We first tested **Piper**, which runs fully on-device and is extremely lightweight. Tuning its
-prosody did not improve the voice enough. This suggested the limitation was the model rather than
-its configuration.
+On the GPU Kokoro was fast enough for real-time streaming. The lesson for me was that a benchmark is
+only true for one setup. When resources move around, it's worth retesting things you ruled out
+before.
 
-We then tested **Kokoro** on GPU with vLLM capped at 60% utilization:
+### DOM or vision
 
-| Model | First call | Warm |
-|---|---:|---:|
-| Kokoro (GPU) | ~1370 ms | **84–128 ms** |
-| Piper (on-device) | — | 139–506 ms |
-
-**Kokoro turned out to be fast enough for real-time streaming once it had GPU access.**
-
-The broader lesson was that benchmarks depend on the system configuration. When resource allocation
-changes, previously rejected components should be tested again.
-
-### Choosing between DOM and vision
-
-For browser interaction, we use **DOM for deterministic tasks and vision for tasks that require
-visual understanding**.
-
-The DOM gives us a structured view of the page: elements, labels, roles, and positions. This works
-well when we already know exactly what action to take. For example, **opening Google, searching
-YouTube, or clicking a known button** are deterministic actions. The agent already knows what to do,
-so there is no reason to spend a vision-model call on them.
-
-Vision is used when the agent needs to **look at the screen and make a decision**. Shopping is a
-good example. The agent may need to identify the right product from several results, check its
-appearance, or choose the correct size. These decisions require visual understanding.
+For the browser, I use the **DOM when the action is already known** and **vision when it needs a
+decision**. Opening Google, searching YouTube or clicking a known button doesn't need a vision call.
+Picking the right product from a results page, or the right size, does.
 
 <figure class="diagram">
 <svg viewBox="0 0 700 162" role="img" aria-labelledby="dom-t">
@@ -271,17 +263,15 @@ appearance, or choose the correct size. These decisions require visual understan
 </svg>
 </figure>
 
-This separation also keeps the system fast. **DOM handles what we already know how to do; vision is
-reserved for decisions that require visual reasoning.**
+This keeps most actions fast and saves the expensive vision calls for when they're needed.
 
-### Handling interruptions
+### Interruptions
 
-While the agent speaks, the microphone captures both the **agent's voice and the user's voice**. A
-simple speech detector therefore sees the agent's own output as a potential interruption. Before
-echo cancellation, the agent could even interrupt itself during its startup line.
-
-A single volume threshold cannot solve this because the loudest signal may be the agent itself. We
-handle interruption detection as a sequence of checks:
+While the agent talks, the mic hears both the agent and you. A plain speech detector treats the
+agent's own voice as an interruption. Before I added echo cancellation, it could cut itself off
+during its own greeting. A volume threshold can't fix that, because the loudest thing in the room
+is often the agent. So detection runs as a chain of checks, and any of them can rule an
+interruption out:
 
 <figure class="diagram">
 <svg viewBox="0 0 700 126" role="img" aria-labelledby="pipe-t">
@@ -315,105 +305,180 @@ handle interruption detection as a sequence of checks:
 </svg>
 </figure>
 
-Echo cancellation is the first and most important step. We tested three cancellers using 50 frames
-containing only the agent's speech played back into the microphone:
+Echo cancellation matters most. I tested three cancellers on audio that contained only the agent's
+voice:
 
-| Canceller | False speech frames |
-|---|---:|
-| NLMS (hand-built) | 21 / 50 |
-| SpeexDSP | 18–19 / 50 |
-| **WebRTC AEC3** | **0 / 50** |
+<figure class="diagram">
+<svg viewBox="0 0 700 118" role="img" aria-labelledby="aec-t">
+<title id="aec-t">False speech frames per echo canceller</title>
+<g font-family="Inter, system-ui, sans-serif" fill="currentColor">
+<text x="178" y="26" font-size="11.5" text-anchor="end">NLMS (hand-built)</text>
+<rect x="190" y="14" width="189.0" height="18" rx="3" fill="var(--d-muted)" opacity="0.55"/>
+<text x="387.0" y="27" font-size="11" text-anchor="start">21 / 50</text>
+<text x="178" y="60" font-size="11.5" text-anchor="end">SpeexDSP</text>
+<rect x="190" y="48" width="166.5" height="18" rx="3" fill="var(--d-muted)" opacity="0.55"/>
+<text x="364.5" y="61" font-size="11" text-anchor="start">18–19 / 50</text>
+<text x="178" y="94" font-size="11.5" text-anchor="end">WebRTC AEC3</text>
+<rect x="190" y="82" width="1.5" height="18" rx="3" fill="var(--d-accent)" opacity="1"/>
+<text x="198.0" y="95" font-size="11" text-anchor="start" font-weight="600">0 / 50</text>
+</g>
+</svg>
+<figcaption>50 frames of only the agent's own voice played back into the mic. A false speech frame is one the VAD still marks as speech after cancellation. Fewer is better.</figcaption>
+</figure>
 
-The other filters removed a lot of energy, but the remaining signal still sounded like speech. That
-was enough for the neural VAD to trigger. The important metric is therefore not simply **how much
-audio was cancelled**, but **whether the remaining audio still looks like speech**.
+NLMS and SpeexDSP removed a lot of energy, but what was left still looked like speech, and that was
+enough to trigger the VAD. So the right question isn't how much audio a canceller removes, it's
+whether what's left still sounds like a voice.
 
-The pause is also reversible because acoustics alone aren't enough. We compare the transcript
-against what the agent was saying at the time. If it matches the agent's own speech, we resume
-playback instead of committing the interruption.
+The pause is reversible, because acoustics alone aren't enough. I compare the transcript with what
+the agent was saying at that moment. If it matches, it was just echo, and playback resumes.
 
-### Gating irreversible actions
+### Confirming actions you can't undo
 
-The final design choice is around actions that are difficult to undo.
+Anything that spends money, sends a message or overwrites data needs a clear spoken yes. Before a
+purchase, the agent reads back the item, variant, quantity, total, address and payment method.
+"Mhm" or "okay" doesn't count, since those often just mean "I'm listening". Anything said while it's
+still reading the summary doesn't count either. If anything is unclear, the action is cancelled.
 
-Anything that **spends money, sends a message, or overwrites data** requires explicit confirmation.
-The confirmation also fails closed: if there is ambiguity, the action is cancelled.
+## Getting the latency down
 
-Before a purchase, the agent reads back the **item, variant, quantity, total, address, and payment
-method**, then waits for a clear spoken confirmation.
+Voice has no loading spinner, so silence feels like lag. From the end of your speech to the first
+audio is about **1.4 s at p50**. Most of that comes from overlapping work:
 
-We reject responses like "mhm" or "okay" because they can simply mean the user is listening. We also
-reject anything spoken while the agent is reading the summary, since the user may not have heard the
-full details.
+- Transcription starts during the endpointing wait, not after it.
+- TTS streams the first chunk right away. Moving it to the GPU cut time to first audio from ~870 ms
+  to ~260 ms.
+- Stopping playback when you interrupt takes about 20 ms.
 
-For irreversible actions, a little extra latency is worth it. **The system should be fast when it
-can be, and conservative when mistakes are expensive.**
+<figure class="diagram">
+<svg viewBox="0 0 700 84" role="img" aria-labelledby="ttfa-t">
+<title id="ttfa-t">Time to first audio before and after moving synthesis to the GPU</title>
+<g font-family="Inter, system-ui, sans-serif" fill="currentColor">
+<text x="178" y="26" font-size="11.5" text-anchor="end">synthesis on CPU</text>
+<rect x="190" y="14" width="391.5" height="18" rx="3" fill="var(--d-muted)" opacity="0.55"/>
+<text x="589.5" y="27" font-size="11" text-anchor="start">~870 ms</text>
+<text x="178" y="60" font-size="11.5" text-anchor="end">synthesis on GPU</text>
+<rect x="190" y="48" width="117.0" height="18" rx="3" fill="var(--d-accent)" opacity="1"/>
+<text x="315.0" y="61" font-size="11" text-anchor="start" font-weight="600">~260 ms</text>
+</g>
+</svg>
+<figcaption>Time from the reply text being ready to the first audio chunk playing.</figcaption>
+</figure>
 
-With those decisions in place, the remaining questions are how fast the system feels, how we measure
-whether it actually works, and how those measurements feed the loop that improves it.
+When a task is slow, the agent fills the gap so you're never left in silence:
 
-## Reducing perceived latency
+<figure class="diagram">
+<svg viewBox="0 0 700 100" role="img" aria-labelledby="tl-t">
+<title id="tl-t">What the user hears while a slow task runs</title>
+<g font-family="Inter, system-ui, sans-serif" fill="currentColor">
+<line x1="40" y1="70" x2="670" y2="70" stroke="var(--d-line)"/>
+<line x1="40.0" y1="66" x2="40.0" y2="74" stroke="var(--d-line)"/>
+<text x="40.0" y="90" font-size="9.5" text-anchor="middle" fill="var(--d-muted)">0 s</text>
+<line x1="145.0" y1="66" x2="145.0" y2="74" stroke="var(--d-line)"/>
+<text x="145.0" y="90" font-size="9.5" text-anchor="middle" fill="var(--d-muted)">2 s</text>
+<line x1="250.0" y1="66" x2="250.0" y2="74" stroke="var(--d-line)"/>
+<text x="250.0" y="90" font-size="9.5" text-anchor="middle" fill="var(--d-muted)">4 s</text>
+<line x1="355.0" y1="66" x2="355.0" y2="74" stroke="var(--d-line)"/>
+<text x="355.0" y="90" font-size="9.5" text-anchor="middle" fill="var(--d-muted)">6 s</text>
+<line x1="460.0" y1="66" x2="460.0" y2="74" stroke="var(--d-line)"/>
+<text x="460.0" y="90" font-size="9.5" text-anchor="middle" fill="var(--d-muted)">8 s</text>
+<line x1="565.0" y1="66" x2="565.0" y2="74" stroke="var(--d-line)"/>
+<text x="565.0" y="90" font-size="9.5" text-anchor="middle" fill="var(--d-muted)">10 s</text>
+<line x1="670.0" y1="66" x2="670.0" y2="74" stroke="var(--d-line)"/>
+<text x="670.0" y="90" font-size="9.5" text-anchor="middle" fill="var(--d-muted)">12 s</text>
+<circle cx="40.0" cy="70" r="5" fill="currentColor"/>
+<line x1="40.0" y1="20" x2="40.0" y2="64" stroke="var(--d-line)"/>
+<text x="40.0" y="14" font-size="10.5" text-anchor="start">you stop talking</text>
+<circle cx="113.5" cy="70" r="5" fill="var(--d-accent)"/>
+<line x1="113.5" y1="44" x2="113.5" y2="64" stroke="var(--d-line)"/>
+<text x="113.5" y="38" font-size="10.5" text-anchor="middle" font-weight="600">first audio (p50)</text>
+<circle cx="223.8" cy="70" r="5" fill="currentColor"/>
+<line x1="223.8" y1="20" x2="223.8" y2="64" stroke="var(--d-line)"/>
+<text x="223.75" y="14" font-size="10.5" text-anchor="middle">progress update</text>
+<circle cx="617.5" cy="70" r="5" fill="currentColor"/>
+<line x1="617.5" y1="20" x2="617.5" y2="64" stroke="var(--d-line)"/>
+<text x="617.5" y="14" font-size="10.5" text-anchor="middle">another update</text>
+</g>
+</svg>
+<figcaption>1.4 s is the median from the end of your speech to the first audio. When a task is slow, the agent first says something short like "On it", then gives updates at 3.5 s and 11 s, so a slow API call never turns into silence.</figcaption>
+</figure>
 
-Voice has no loading indicator, so **silence feels like latency**. Our pipeline reaches about
-**1.4 s p50** from end-of-speech to first audio by overlapping work wherever possible.
-
-We start transcription **before the turn ends**, using the endpointing window to run recognition in
-parallel. For TTS, we stream the first audio chunk immediately. Moving synthesis to the GPU reduced
-time-to-first-audio from **~870 ms to ~260 ms**. Interruptions are also cheap: stopping active and
-queued audio takes about **20 ms**.
-
-For unavoidable delays, we use short acknowledgements like **"Okay," "On it," or "Let me check."**
-Longer operations get another update at **3.5 s and 11 s**, so a slow API call doesn't feel like
-silence.
-
-The main remaining bottleneck is **vision**. Lower screenshot resolution and JPEG quality reduce
-inference time but also remove information the model may need, making this a good candidate for
-automated optimization.
+The biggest remaining cost is vision. Lower screenshot resolution and JPEG quality make it faster,
+but also throw away detail the model might need. That trade-off is a good job for the automated
+loop.
 
 ## Evaluation
 
-We evaluate the agent on two things: **whether it completes the task correctly and whether our LLM
-judge can reliably measure that correctness**.
+I measure two things: whether the agent actually did the task, and whether my judge can tell.
 
-The benchmark contains **288 logged turns** plus live task runs covering the same intent mix:
-Spotify playlist creation, Gmail drafts, navigation, flight search, and constrained shopping on real
-websites.
+The data is **288 logged turns**, plus live runs on real sites with the same mix of requests:
 
-The live set mirrors observed traffic rather than probing for failures:
+<figure class="diagram">
+<svg viewBox="0 0 700 214" role="img" aria-labelledby="mix-t">
+<title id="mix-t">Share of real traffic by intent</title>
+<g font-family="Inter, system-ui, sans-serif" fill="currentColor">
+<text x="178" y="26" font-size="11.5" text-anchor="end">Browser navigation</text>
+<rect x="190" y="14" width="378.0" height="18" rx="3" fill="var(--d-muted)" opacity="0.55"/>
+<text x="576.0" y="27" font-size="11" text-anchor="start">42%</text>
+<text x="178" y="59" font-size="11.5" text-anchor="end">Spotify playlists</text>
+<rect x="190" y="47" width="243.0" height="18" rx="3" fill="var(--d-muted)" opacity="0.55"/>
+<text x="441.0" y="60" font-size="11" text-anchor="start">27%</text>
+<text x="178" y="92" font-size="11.5" text-anchor="end">Gmail</text>
+<rect x="190" y="80" width="63.0" height="18" rx="3" fill="var(--d-muted)" opacity="0.55"/>
+<text x="261.0" y="93" font-size="11" text-anchor="start">7%</text>
+<text x="178" y="125" font-size="11.5" text-anchor="end">Vision</text>
+<rect x="190" y="113" width="63.0" height="18" rx="3" fill="var(--d-muted)" opacity="0.55"/>
+<text x="261.0" y="126" font-size="11" text-anchor="start">7%</text>
+<text x="178" y="158" font-size="11.5" text-anchor="end">Flights</text>
+<rect x="190" y="146" width="54.0" height="18" rx="3" fill="var(--d-muted)" opacity="0.55"/>
+<text x="252.0" y="159" font-size="11" text-anchor="start">6%</text>
+<text x="178" y="191" font-size="11.5" text-anchor="end">Q&amp;A, smalltalk, explain</text>
+<rect x="190" y="179" width="162.0" height="18" rx="3" fill="var(--d-muted)" opacity="0.55"/>
+<text x="360.0" y="192" font-size="11" text-anchor="start">~18%</text>
+</g>
+</svg>
+<figcaption>Share of real traffic by intent. The live task set follows the same mix, so it tests what people actually asked for.</figcaption>
+</figure>
 
-| | share of real traffic | in the live set |
-|---|---:|---|
-| Browser navigation | 42% | open a site, search a retailer, read back a result |
-| Spotify playlists | 27% | create a playlist with a named artist or track count |
-| Gmail | 7% | draft a reply, search the inbox (drafts only, never sent) |
-| Vision | 7% | act on something only visible on screen |
-| Flights | 6% | search against the live calendar |
-| Q&A, smalltalk, explain | ~18% | the conversational tail |
+On top of that there's a browser suite of about 100 tasks in difficulty tiers. They go from clicking
+one known control up to constrained shopping: a specific product in a specific size and colour,
+added to the cart.
 
-Alongside that sits a browser task suite of roughly 100 tasks in difficulty tiers, from single known
-controls up to constrained shopping — a specific product in a specific size and colour, driven
-through to cart.
+I check results in the real world, not from what the agent says. Is the item really in the cart?
+Does the Gmail draft exist when I ask the API? I wrote **156 failure modes** across 10 categories:
+target, extent, context, consent, side effects, timing, reporting, recovery, liveness and
+fabrication.
 
-We verify results from the **actual environment**. For example, we check whether an item is really
-in the cart or whether a Gmail draft actually exists through provider APIs.
+The judge is **Opus 5**, a different and stronger model than the Haiku that does the parsing. It
+scores each check separately, can abstain when there isn't enough evidence, never sees the expected
+answer, and doesn't score turns that have no recorded world state.
 
-We define **156 failure modes** across 10 categories: target, extent, context, consent, side
-effects, timing, reporting, recovery, liveness, and fabrication.
+My human labels are split 70/30 into dev and held-out sets. This is where I learned the most:
 
-The judge is **Opus 5**, while the agent's intent parsing uses Haiku. We deliberately use a
-stronger, separate model to reduce judge bias. The judge scores each check independently and can
-abstain when there isn't enough evidence. It never sees the expected answer, and turns without a
-recorded world state are not scored.
+<figure class="diagram">
+<svg viewBox="0 0 700 118" role="img" aria-labelledby="judge-t">
+<title id="judge-t">Judge agreement with human labels</title>
+<g font-family="Inter, system-ui, sans-serif" fill="currentColor">
+<text x="178" y="26" font-size="11.5" text-anchor="end">dev set, before spec</text>
+<rect x="190" y="14" width="261.0" height="18" rx="3" fill="var(--d-muted)" opacity="0.55"/>
+<text x="459.0" y="27" font-size="11" text-anchor="start">58%</text>
+<text x="178" y="60" font-size="11.5" text-anchor="end">dev set, with spec</text>
+<rect x="190" y="48" width="405.0" height="18" rx="3" fill="var(--d-muted)" opacity="0.55"/>
+<text x="603.0" y="61" font-size="11" text-anchor="start">90%</text>
+<text x="178" y="94" font-size="11.5" text-anchor="end">held-out set, with spec</text>
+<rect x="190" y="82" width="252.0" height="18" rx="3" fill="var(--d-accent)" opacity="1"/>
+<text x="450.0" y="95" font-size="11" text-anchor="start" font-weight="600">56%  (κ = 0.33)</text>
+</g>
+</svg>
+<figcaption>Agreement between the Opus 5 judge and my labels. The evaluation spec looked like a big win on the labels it was written against, but on the sealed set of nine scenarios it reached only 56%. Only the held-out number drives the loop.</figcaption>
+</figure>
 
-Human labels are split **70/30** between development and held-out sets. The evaluation spec improved
-agreement from 58% to 90% on the development set, but only 56% (κ = 0.33) on the sealed set of nine
-scenarios. The gap showed that part of the improvement came from fitting the judge to its
-development labels, so only the held-out score drives the improvement loop.
+The spec mostly taught the judge my dev labels. That's why only the held-out score feeds the loop.
 
 ## The self-improving loop
 
-Instead of manually reading traces, deciding what broke, patching it, and judging whether it
-improved, the loop runs that process automatically:
+Normally I'd read traces, figure out what broke, patch it and check whether it got better. The loop
+does that on its own:
 
 <figure class="diagram">
 <svg viewBox="0 0 700 122" role="img" aria-labelledby="loop-t">
@@ -456,18 +521,16 @@ improved, the loop runs that process automatically:
 </svg>
 </figure>
 
-Four roles stay separate: **Haiku 4.5 + Qwen2.5-VL** are the subject, **Opus 5** is the judge, the
-**orchestrator** controls the evidence, and the **researcher** diagnoses and patches failures.
+The roles stay separate. **Haiku 4.5 + Qwen2.5-VL** are the agent being improved, **Opus 5** judges,
+the **orchestrator** decides what evidence the researcher sees, and the **researcher** diagnoses
+failures and writes patches.
 
-### Diagnose before patching
+**Diagnose first.** When I asked the researcher straight for a fix, it gave me several near-identical
+patches, each predicting a perfect score. When I made it diagnose first, it found that three
+different task failures came from one `(0,0)` click slipping past a fail-safe. Now every patch needs a
+written diagnosis and an observation that could prove it wrong.
 
-We found that asking the researcher directly for a fix produced several similar patches, all
-predicting perfect scores. Asking it to **diagnose the failure first** led to a much more useful
-result: three task failures were traced to a single `(0,0)` click leaking through a fail-safe.
-
-Patches now require an explicit diagnosis and an observation that could disprove it.
-
-### Four outcomes
+Each round ends in one of four ways:
 
 <figure class="diagram">
 <svg viewBox="0 0 700 166" role="img" aria-labelledby="out-t">
@@ -494,13 +557,13 @@ Patches now require an explicit diagnosis and an observation that could disprove
 </svg>
 </figure>
 
-The loop can change **prompts, policies, and training parameters**, but it cannot change the
-**labels, scorer, or held-out split**.
+The loop can change prompts, policies and training settings. It can't touch the labels, the scorer
+or the held-out split.
 
 ### Cheap rewards
 
-LLM judges are too slow and expensive to use as a per-step RL reward. For interruption recovery, we
-instead use deterministic signals from what happens next:
+An LLM judge is too slow and expensive to use as a reward at every RL step. For interruption
+recovery I read the reward from what you do next:
 
 <figure class="diagram">
 <svg viewBox="0 0 700 194" role="img" aria-labelledby="rew-t">
@@ -527,50 +590,72 @@ instead use deterministic signals from what happens next:
 </svg>
 </figure>
 
-Three of those five signals are negatives about being interrupted, which leaves an obvious exploit:
-an agent that can never be interrupted scores perfectly on all three. **Task completion is therefore
-a required positive term, not a bonus** — a policy that dodges every interruption and finishes
-nothing still scores badly.
+Three of those five signals punish being interrupted, which is easy to game: an agent that never
+lets you interrupt scores perfectly on all three. So task completion is a **required** term, not a
+bonus. A policy that dodges interruptions and finishes nothing still scores badly.
 
-### What we have trained
+### What I've trained so far
 
-One common vision failure is a **dead click**: the action changes nothing, and the model clicks the
-same place again. These episodes naturally produce preference pairs: same screen, one ineffective
-action versus the better alternative.
+A common vision failure is the **dead click**: the click changes nothing, and the model clicks the
+same spot again. These give natural preference pairs: same screen, the useless click versus a better
+one. From **232 episodes** I got **133 pairs** on real screens and sites.
 
-From **232 episodes**, we generated **133 preference pairs** from real screens and sites.
+I trained a **7B** model instead of the 32B one I serve. DPO needs the policy and a reference model
+in memory at once, and that doesn't fit next to the 32B model on one 80 GB GPU. The smaller model is
+also much cheaper to iterate on.
 
-We train a **7B model** rather than the 32B serving model. DPO requires both the policy and
-reference model in memory, which does not fit alongside the 32B model on one 80 GB GPU. The smaller
-model also makes iteration much cheaper.
-
-| Metric | Baseline | Trained |
-|---|---:|---:|
-| Held-out preference accuracy | 0.5455 | **0.7727** |
-| Reward margin | −0.0006 | **+0.0257** |
+<figure class="diagram">
+<svg viewBox="0 0 700 110" role="img" aria-labelledby="dpo-t">
+<title id="dpo-t">Held-out preference accuracy before and after DPO</title>
+<g font-family="Inter, system-ui, sans-serif" fill="currentColor">
+<line x1="190.0" y1="8" x2="190.0" y2="84" stroke="var(--d-line)" opacity="0.3"/>
+<text x="190.0" y="100" font-size="9.5" text-anchor="middle" fill="var(--d-muted)">0.00</text>
+<line x1="302.5" y1="8" x2="302.5" y2="84" stroke="var(--d-line)" opacity="0.3"/>
+<text x="302.5" y="100" font-size="9.5" text-anchor="middle" fill="var(--d-muted)">0.25</text>
+<line x1="415.0" y1="8" x2="415.0" y2="84" stroke="var(--d-line)" opacity="0.9" stroke-dasharray="3 3"/>
+<text x="415.0" y="100" font-size="9.5" text-anchor="middle" fill="var(--d-muted)">0.50</text>
+<line x1="527.5" y1="8" x2="527.5" y2="84" stroke="var(--d-line)" opacity="0.3"/>
+<text x="527.5" y="100" font-size="9.5" text-anchor="middle" fill="var(--d-muted)">0.75</text>
+<line x1="640.0" y1="8" x2="640.0" y2="84" stroke="var(--d-line)" opacity="0.3"/>
+<text x="640.0" y="100" font-size="9.5" text-anchor="middle" fill="var(--d-muted)">1.00</text>
+<text x="419.0" y="16" font-size="9" text-anchor="start" fill="var(--d-muted)">chance</text>
+<text x="178" y="34" font-size="11.5" text-anchor="end">7B before DPO</text>
+<line x1="354.5" y1="30" x2="516.5" y2="30" stroke="var(--d-muted)" opacity="0.55" stroke-width="2"/>
+<line x1="354.5" y1="25" x2="354.5" y2="35" stroke="var(--d-muted)" opacity="0.55" stroke-width="2"/>
+<line x1="516.5" y1="25" x2="516.5" y2="35" stroke="var(--d-muted)" opacity="0.55" stroke-width="2"/>
+<circle cx="435.5" cy="30" r="5" fill="var(--d-muted)" opacity="0.55"/>
+<text x="524.475" y="34" font-size="11" text-anchor="start">0.55</text>
+<text x="178" y="68" font-size="11.5" text-anchor="end">7B after DPO</text>
+<line x1="456.7" y1="64" x2="618.7" y2="64" stroke="var(--d-accent)" opacity="1" stroke-width="2"/>
+<line x1="456.7" y1="59" x2="456.7" y2="69" stroke="var(--d-accent)" opacity="1" stroke-width="2"/>
+<line x1="618.7" y1="59" x2="618.7" y2="69" stroke="var(--d-accent)" opacity="1" stroke-width="2"/>
+<circle cx="537.7" cy="64" r="5" fill="var(--d-accent)" opacity="1"/>
+<text x="626.715" y="68" font-size="11" text-anchor="start" font-weight="600">0.77</text>
+</g>
+</svg>
+<figcaption>How often the model prefers the better action on 22 held-out dead-click pairs. Whiskers show the rough ±0.18 interval you get from only 22 examples. Reward margin went from −0.0006 to +0.0257.</figcaption>
+</figure>
 
 ## What's next
 
-Most of the near-term work is focused on making the improvement loop fully autonomous:
-
-- **Scale the loop across the validation set.** Run each prompt in its own loop and budget so one
-  difficult task cannot consume the rounds meant for another. Each round records the diagnosis,
-  confidence, patch status, and re-run result.
-- **Close the training loop.** DPO on the vision model is still triggered manually. The goal is for
-  the loop to propose the training change, run it, and keep or revert it based on the held-out
-  score. The final step is serving the tuned adapter so improvements are measured on the live agent.
-- **Learn interruption recovery.** What happens after an interruption — resume, recap, restart,
-  drop, or amend — is still a hardcoded decision table. This is a good RL target because it runs
-  once per turn, not per audio frame, and the following turns already provide the reward signal. The
-  main blocker is collecting enough episodes.
+- **Run the loop across the whole validation set.** Each prompt gets its own loop and budget, so one
+  hard task can't eat everyone else's rounds. Every round logs the diagnosis, confidence, patch
+  status and re-run result.
+- **Close the training loop.** I still start DPO on the vision model by hand. I want the loop to
+  propose the training change, run it, and keep or revert it based on the held-out score, then serve
+  the tuned adapter so the gain is measured on the live agent.
+- **Learn interruption recovery.** What happens after an interruption (resume, recap, restart, drop
+  or amend) is still a hardcoded table. It's a good RL target because it runs once per turn, not per
+  audio frame, and the next turns already give the reward. The blocker is collecting enough
+  episodes.
 
 ## Limitations
 
-- The DPO result is small. 22 held-out examples, so each moves the score about 4.5 points and the
-  confidence interval is roughly ±0.18. Read `0.77` as "clearly moved", not "77% accurate".
-- The acoustic evaluation uses synthetic audio. It pins the detection logic, not behaviour across
-  real microphones, rooms and background noise. The sweep calls `min_raw_rms=0.003` optimal on a
-  fixture set built around 0.003, which is circular.
-- Self-correction works only within a single utterance, so a correction made across turns creates a
-  duplicate rather than a fix. The vision path captures the primary display only, so a browser on an
-  external monitor is operated on the wrong screen.
+- The DPO result is small. With 22 held-out examples, each one moves the score by about 4.5 points
+  and the interval is roughly ±0.18. Read 0.77 as "clearly moved", not "77% accurate".
+- The acoustic tests use synthetic audio. They check the detection logic, not how it behaves with
+  real mics, rooms and background noise. The sweep also picks `min_raw_rms=0.003` as best on a test
+  set that was built around 0.003, which is circular.
+- Self-correction only works inside one utterance. A correction in a later turn creates a duplicate
+  task instead of fixing the first one. Vision only captures the main display, so a browser on an
+  external monitor gets operated on the wrong screen.
